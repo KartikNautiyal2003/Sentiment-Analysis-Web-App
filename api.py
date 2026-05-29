@@ -1,10 +1,13 @@
 from flask import Flask, request, jsonify, send_file, render_template
 import re
 from io import BytesIO
+from flask_cors import CORS
 
-# nltk.download('stopwords')
 from nltk.corpus import stopwords
 from nltk.stem.porter import PorterStemmer
+import matplotlib
+# CRITICAL: Stops Matplotlib from opening GUI windows and crashing the Flask thread
+matplotlib.use('Agg') 
 import matplotlib.pyplot as plt
 import pandas as pd
 import pickle
@@ -13,7 +16,7 @@ import base64
 STOPWORDS = set(stopwords.words("english"))
 
 app = Flask(__name__)
-
+CORS(app)
 
 @app.route("/test", methods=["GET"])
 def test():
@@ -27,53 +30,68 @@ def home():
 
 @app.route("/predict", methods=["POST"])
 def predict():
-    # Select the predictor to be loaded from Models folder
-    predictor = pickle.load(open(r"Models/model_xgb.pkl", "rb"))
+    # Load your trained models
+    predictor = pickle.load(open(r"Models/model_rf.pkl", "rb"))
     scaler = pickle.load(open(r"Models/scaler.pkl", "rb"))
     cv = pickle.load(open(r"Models/countVectorizer.pkl", "rb"))
+    
     try:
-        # Check if the request contains a file (for bulk prediction) or text input
+        # 1. Handle Bulk CSV Processing
         if "file" in request.files:
-            # Bulk prediction from CSV file
             file = request.files["file"]
+            if file.filename == '':
+                return jsonify({"error": "No file selected"})
+                
             data = pd.read_csv(file)
 
-            predictions, graph = bulk_prediction(predictor, scaler, cv, data)
+            # Generate predictions and the pie chart
+            predictions_csv, graph_buffer = bulk_prediction(predictor, scaler, cv, data)
 
+            # Convert the pie chart image bytes to a safe Base64 string for JavaScript
+            graph_base64 = base64.b64encode(graph_buffer.getbuffer()).decode("ascii")
+
+            # Create response matching standard web fetch headers
             response = send_file(
-                predictions,
+                predictions_csv,
                 mimetype="text/csv",
                 as_attachment=True,
                 download_name="Predictions.csv",
             )
 
+            # Expose custom headers so your landing.html JavaScript can read them
             response.headers["X-Graph-Exists"] = "true"
-
-            response.headers["X-Graph-Data"] = base64.b64encode(
-                graph.getbuffer()
-            ).decode("ascii")
+            response.headers["Access-Control-Expose-Headers"] = "X-Graph-Exists, X-Graph-Data"
+            response.headers["X-Graph-Data"] = graph_base64
 
             return response
 
-        elif "text" in request.json:
-            # Single string prediction
-            text_input = request.json["text"]
-            predicted_sentiment = single_prediction(predictor, scaler, cv, text_input)
+        # 2. Handle Single Text Processing
+        else:
+            text_input = ""
+            if request.is_json and "text" in request.json:
+                text_input = request.json["text"]
+            elif "text" in request.form:
+                text_input = request.form["text"]
+            else:
+                return jsonify({"error": "No text field found."})
 
+            predicted_sentiment = single_prediction(predictor, scaler, cv, text_input)
             return jsonify({"prediction": predicted_sentiment})
 
     except Exception as e:
-        return jsonify({"error": str(e)})
+        print(f"Server Error Exception: {str(e)}") # Prints error to terminal for visibility
+        return jsonify({"error": str(e)}), 500
 
 
 def single_prediction(predictor, scaler, cv, text_input):
     corpus = []
     stemmer = PorterStemmer()
-    review = re.sub("[^a-zA-Z]", " ", text_input)
+    review = re.sub("[^a-zA-Z]", " ", str(text_input))
     review = review.lower().split()
     review = [stemmer.stem(word) for word in review if not word in STOPWORDS]
     review = " ".join(review)
     corpus.append(review)
+    
     X_prediction = cv.transform(corpus).toarray()
     X_prediction_scl = scaler.transform(X_prediction)
     y_predictions = predictor.predict_proba(X_prediction_scl)
@@ -85,8 +103,12 @@ def single_prediction(predictor, scaler, cv, text_input):
 def bulk_prediction(predictor, scaler, cv, data):
     corpus = []
     stemmer = PorterStemmer()
+    
+    # Automatically finds 'Sentence' column, or defaults to the first column
+    text_column = "Sentence" if "Sentence" in data.columns else data.columns[0]
+    
     for i in range(0, data.shape[0]):
-        review = re.sub("[^a-zA-Z]", " ", data.iloc[i]["Sentence"])
+        review = re.sub("[^a-zA-Z]", " ", str(data.iloc[i][text_column]))
         review = review.lower().split()
         review = [stemmer.stem(word) for word in review if not word in STOPWORDS]
         review = " ".join(review)
@@ -99,22 +121,26 @@ def bulk_prediction(predictor, scaler, cv, data):
     y_predictions = list(map(sentiment_mapping, y_predictions))
 
     data["Predicted sentiment"] = y_predictions
+    
     predictions_csv = BytesIO()
-
     data.to_csv(predictions_csv, index=False)
     predictions_csv.seek(0)
 
-    graph = get_distribution_graph(data)
+    graph_buffer = get_distribution_graph(data)
 
-    return predictions_csv, graph
+    return predictions_csv, graph_buffer
 
 
 def get_distribution_graph(data):
+    plt.clf() # Clear current active figure to save memory
     fig = plt.figure(figsize=(5, 5))
-    colors = ("green", "red")
-    wp = {"linewidth": 1, "edgecolor": "black"}
+    
+    color_map = {"Positive": "green", "Negative": "red"}
     tags = data["Predicted sentiment"].value_counts()
-    explode = (0.01, 0.01)
+    colors = [color_map[sentiment] for sentiment in tags.index]
+    
+    wp = {"linewidth": 1, "edgecolor": "black"}
+    explode = [0.01] * len(tags)
 
     tags.plot(
         kind="pie",
@@ -129,11 +155,12 @@ def get_distribution_graph(data):
         ylabel="",
     )
 
-    graph = BytesIO()
-    plt.savefig(graph, format="png")
-    plt.close()
+    graph_bytes = BytesIO()
+    plt.savefig(graph_bytes, format="png", bbox_inches="tight")
+    graph_bytes.seek(0)
+    plt.close(fig) # Safely release object from memory
 
-    return graph
+    return graph_bytes
 
 
 def sentiment_mapping(x):
